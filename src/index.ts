@@ -10,6 +10,10 @@ const height = 60;
 const bytesPerPixel = 3; // RGB24なので1ピクセルあたり3バイト (R:1, G:1, B:1)
 const frameSize = width * height * bytesPerPixel; // 1フレームあたりのバイト数
 
+// 明るさに応じて割り当てるASCII文字（暗い→明るい）
+// 文字の種類や順序で表現が変わります。色々試してみてください。
+const ASCII_CHARS = " .,:;i1tfLCG08@";
+
 const ffmpegArgs = [
 	"-i",
 	videoPath,
@@ -24,6 +28,36 @@ const ffmpegArgs = [
 
 // ffmpegを子プロセスとして実行
 const ffmpegProcess = spawn(ffmpegPath, ffmpegArgs);
+
+/**
+ * 1フレーム分のBufferデータをASCII文字列に変換する
+ * @param frame 1フレーム分のデータ (width * height * 3 バイト)
+ * @param width フレームの幅
+ * @param height フレームの高さ
+ * @returns ASCII文字列
+ */
+function frameToAscii(frame: Buffer, width: number, height: number): string {
+	let asciiFrame = "";
+	for (let y = 0; y < height; y++) {
+		for (let x = 0; x < width; x++) {
+			const offset = (y * width + x) * bytesPerPixel;
+			const r = frame[offset]!;
+			const g = frame[offset + 1]!;
+			const b = frame[offset + 2]!;
+
+			// RGBから輝度（明るさ）を計算 (簡易的な加重平均)
+			const brightness = 0.299 * r + 0.587 * g + 0.114 * b;
+
+			// 輝度をASCII文字のインデックスにマッピング
+			const charIndex = Math.floor(
+				(brightness / 255) * (ASCII_CHARS.length - 1),
+			);
+			asciiFrame += ASCII_CHARS[charIndex];
+		}
+		asciiFrame += "\n"; // 行の終わりに改行を追加
+	}
+	return asciiFrame;
+}
 
 // 受信したデータを一時的に保持するバッファ
 let buffer = Buffer.alloc(0);
@@ -45,11 +79,11 @@ ffmpegProcess.stdout.on("data", (chunk) => {
 
 		// フレームを処理（ここではログ出力のみ）
 		frameCount++;
-		console.log(
-			`Frame ${frameCount} received. Size: ${frame.length} bytes.`,
-		);
+		const asciiFrame = frameToAscii(frame, width, height);
+		console.log(asciiFrame); // 変換したASCIIアートを出力
 
 		// TODO: ここでフレームデータをASCII変換などの次の処理に渡す
+		// → 完了！
 	}
 });
 
