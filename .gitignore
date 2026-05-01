@@ -143,5 +143,5 @@ vite.config.ts.timestamp-*
 .vite/
 
 # test-video
-badapple.mp4
+*.mp4
 output.raw
