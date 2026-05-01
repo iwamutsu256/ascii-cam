@@ -19,6 +19,13 @@ interface VideoInfo {
 	aspectRatio: number;
 }
 
+interface PixelState {
+	char: string;
+	r: number;
+	g: number;
+	b: number;
+}
+
 /**
  * ffprobeを使って動画ファイルからアスペクト比を取得する
  * @param filePath 動画ファイルのパス
@@ -84,41 +91,78 @@ function getVideoInfo(filePath: string): Promise<VideoInfo> {
 }
 
 /**
- * 1フレーム分のBufferデータをASCII文字列に変換する
- * @param frame 1フレーム分のデータ (width * height * 3 バイト)
+ * 前のフレームとの差分を検出し、更新に必要なANSIエスケープコードのみを生成する
+ * @param currentFrame 現在のフレームのBufferデータ
+ * @param previousState 前のフレームの状態を保持する2次元配列
  * @param width フレームの幅
  * @param height フレームの高さ
- * @returns ASCII文字列
+ * @returns ターミナルを更新するためのANSIエスケープコード文字列
  */
-function frameToAscii(frame: Buffer, width: number, height: number): string {
-	let asciiFrame = "";
-	for (let y = 0; y < height; y += CHAR_ASPECT_RATIO) {
+function renderDiffFrame(
+	currentFrame: Buffer,
+	previousState: (PixelState | null)[][],
+	width: number,
+	height: number,
+): string {
+	const commands: string[] = [];
+	let lastSetR = -1;
+	let lastSetG = -1;
+	let lastSetB = -1;
+
+	const displayHeight = Math.floor(height / CHAR_ASPECT_RATIO);
+
+	for (let y = 0; y < displayHeight; y++) {
+		if (!previousState[y]) {
+			previousState[y] = [];
+		}
 		for (let x = 0; x < width; x++) {
-			const offset = (y * width + x) * bytesPerPixel;
-			const r = frame[offset]!;
-			const g = frame[offset + 1]!;
-			const b = frame[offset + 2]!;
+			const bufferY = y * CHAR_ASPECT_RATIO;
+			const offset = (bufferY * width + x) * bytesPerPixel;
+			const r = currentFrame[offset]!;
+			const g = currentFrame[offset + 1]!;
+			const b = currentFrame[offset + 2]!;
 
 			// RGBから輝度（明るさ）を計算 (簡易的な加重平均)
 			const brightness = 0.299 * r + 0.587 * g + 0.114 * b;
-
-			// 輝度をASCII文字のインデックスにマッピング
 			const charIndex = Math.floor(
 				(brightness / 255) * (ASCII_CHARS.length - 1),
 			);
-			asciiFrame += ASCII_CHARS[charIndex];
+			const char = ASCII_CHARS[charIndex]!;
+
+			const previousPixel = previousState[y]![x];
+
+			// ピクセル（文字または色）が前のフレームから変化した場合のみ描画処理を行う
+			if (
+				!previousPixel ||
+				char !== previousPixel.char ||
+				r !== previousPixel.r ||
+				g !== previousPixel.g ||
+				b !== previousPixel.b
+			) {
+				// カーソルを目的の位置に移動 (ANSIエスケープコードは1ベース)
+				commands.push(`\x1B[${y + 1};${x + 1}H`);
+
+				// 色が最後に設定した色と違う場合のみ、色指定コードを送信
+				if (r !== lastSetR || g !== lastSetG || b !== lastSetB) {
+					commands.push(`\x1B[38;2;${r};${g};${b}m`);
+					lastSetR = r;
+					lastSetG = g;
+					lastSetB = b;
+				}
+				commands.push(char); // 新しい文字を描画
+				previousState[y]![x] = { char, r, g, b }; // 現在の状態を保存
+			}
 		}
-		asciiFrame += "\n"; // 行の終わりに改行を追加
 	}
-	return asciiFrame;
+	return commands.join("");
 }
 
 /**
  * ターミナルの状態を復元するクリーンアップ関数
  */
 function cleanup() {
-	// カーソルを再表示し、メインスクリーンバッファに戻す
-	process.stdout.write("\x1B[?25h\x1B[?1049l");
+	// 色をリセットし、カーソルを再表示し、メインスクリーンバッファに戻す
+	process.stdout.write("\x1B[0m\x1B[?25h\x1B[?1049l");
 }
 
 async function main() {
@@ -159,6 +203,9 @@ async function main() {
 
 	const frameSize = width * height * bytesPerPixel;
 	const maxBufferSize = frameSize * MAX_BUFFERED_FRAMES; // バッファの最大サイズ(byte)
+
+	// 差分描画のために、前のフレームの状態を保持する配列
+	const previousFrameState: (PixelState | null)[][] = [];
 
 	// --- プロセス起動とイベントハンドラ設定 ---
 
@@ -205,6 +252,9 @@ async function main() {
 	});
 
 	// --- 描画ループ ---
+	// アニメーションを開始する前に、一度だけ画面をクリアする
+	process.stdout.write("\x1B[2J");
+
 	const renderLoop = setInterval(() => {
 		if (buffer.length >= frameSize) {
 			const frame = buffer.subarray(0, frameSize);
@@ -219,8 +269,13 @@ async function main() {
 			}
 
 			frameCount++;
-			const asciiFrame = frameToAscii(frame, width, height);
-			process.stdout.write("\x1B[2J\x1B[0;0H" + asciiFrame);
+			const asciiCommands = renderDiffFrame(
+				frame,
+				previousFrameState,
+				width,
+				height,
+			);
+			process.stdout.write(asciiCommands);
 		} else if (ffmpegFinished) {
 			cleanup();
 			clearInterval(renderLoop);
