@@ -1,0 +1,27 @@
+{
+	"name": "ascii-cam",
+	"version": "1.0.0",
+	"description": "カメラや動画の映像をリアルタイムでASCIIアートに変換し、ターミナル上に描画するCLIツールです。",
+	"type": "module",
+	"main": "index.js",
+	"scripts": {
+		"start": "node --loader ts-node/esm src/index.ts",
+		"test": "echo \"Error: no test specified\" && exit 1"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/iwamutsu256/ascii-cam.git"
+	},
+	"keywords": [],
+	"author": "",
+	"license": "ISC",
+	"bugs": {
+		"url": "https://github.com/iwamutsu256/ascii-cam/issues"
+	},
+	"homepage": "https://github.com/iwamutsu256/ascii-cam#readme",
+	"devDependencies": {
+		"@types/node": "^25.6.0",
+		"ts-node": "^10.9.2",
+		"typescript": "^6.0.3"
+	}
+}
