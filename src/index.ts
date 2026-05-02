@@ -257,6 +257,13 @@ function cleanup() {
 	process.stdout.write("\x1B[0m\x1B[?25h\x1B[?1049l");
 }
 
+function parseCliArgs() {
+	const rawArgs = process.argv.slice(2);
+	const isCannyMode = rawArgs.includes("--canny");
+	const filteredArgs = rawArgs.filter((arg) => arg !== "--canny");
+	return { isCannyMode, filteredArgs };
+}
+
 /**
  * 指定された入力ソースでストリーム再生を開始する
  */
@@ -264,6 +271,7 @@ async function playStream(
 	inputArgs: string[],
 	sourceAspectRatio: number,
 	isCameraMode: boolean,
+	isCannyMode: boolean,
 ) {
 	// --- ターミナルサイズに基づいた動的な値の計算 ---
 	const terminalCols = process.stdout.columns;
@@ -324,7 +332,9 @@ async function playStream(
 
 	// --- Worker Threadと描画ループのセットアップ ---
 	// CPU負荷の高い処理を別スレッドに逃がす
-	const worker = new Worker(new URL("./worker.js", import.meta.url));
+	const worker = new Worker(new URL("./worker.js", import.meta.url), {
+		workerData: { isCannyMode },
+	});
 	let isWorkerBusy = false;
 
 	// --- FPS制御のための変数 ---
@@ -489,7 +499,8 @@ async function selectCameraDevice(): Promise<CameraDevice | null> {
 }
 
 async function main() {
-	const inputSource = process.argv[2];
+	const { isCannyMode, filteredArgs } = parseCliArgs();
+	const inputSource = filteredArgs[0];
 
 	if (!inputSource || inputSource.toLowerCase() === "camera") {
 		// カメラモード: 対話的に選択
@@ -501,7 +512,7 @@ async function main() {
 		const inputArgs = getCameraFfmpegArgs(selectedDevice.id);
 		// カメラの入力解像度をffmpegのデフォルトに任せるため、
 		// 一般的なHDウェブカメラのアスペクト比である16:9を仮定する
-		await playStream(inputArgs, 16 / 9, true);
+		await playStream(inputArgs, 16 / 9, true, isCannyMode);
 	} else {
 		// ファイルモード
 		const videoPath = inputSource;
@@ -511,7 +522,7 @@ async function main() {
 		}
 		const videoInfo = await getVideoInfo(videoPath);
 		const inputArgs = ["-i", videoPath];
-		await playStream(inputArgs, videoInfo.aspectRatio, false);
+		await playStream(inputArgs, videoInfo.aspectRatio, false, isCannyMode);
 	}
 }
 

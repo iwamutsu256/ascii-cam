@@ -95,14 +95,18 @@ npm install
         npm start -- <動画ファイルのパス>
         ```
 
-        例:
+    - **Canny エッジモード:**
 
         ```bash
-        npm start -- ./my-video.mp4
+        npm start -- --canny camera
         ```
 
----
+        または
 
-## ⚠️ 注意事項
+        ```bash
+        npm start -- camera --canny
+        ```
 
-パフォーマンスは、お使いのターミナル、実行環境、入力ソースに大きく依存します。
+        ```bash
+        npm start -- --canny ./my-video.mp4
+        ```
