@@ -3,7 +3,8 @@ import { parentPort } from "worker_threads";
 // これらの定数と型は、メインスレッドとワーカースレッドで共有されます
 const bytesPerPixel = 3;
 const CHAR_ASPECT_RATIO = 2;
-const ASCII_CHARS = " .,:;i1tfLCG08@";
+// 輝度順に並べた70段階のASCII文字セット（明るい→暗い）
+const ASCII_CHARS = " `.-':_,^=;><+!rc*/z?sLTv)J7(|Fi{C}fI31tlu[neoZ5Yxjya]2ESwqkP6h9d4VpOGbUAKXHm8RD#$Bg0MNWQ%&@";
 
 interface PixelState {
 	char: string;

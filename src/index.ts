@@ -14,10 +14,6 @@ const bytesPerPixel = 3; // RGB24なので1ピクセルあたり3バイト (R:1,
 const CHAR_ASPECT_RATIO = 2; // ターミナル文字のアスペクト比（高さ/幅）
 const FPS = 15;
 const MAX_BUFFERED_FRAMES = 30; // バッファに保持する最大のフレーム数（約2秒分）
-const FRAME_INTERVAL = 1000 / FPS; // 1フレームあたりの時間(ms)
-// 明るさに応じて割り当てるASCII文字（暗い→明るい）
-// 文字の種類や順序で表現が変わります。色々試してみてください。
-const ASCII_CHARS = " .,:;i1tfLCG08@";
 
 interface VideoInfo {
 	aspectRatio: number;
