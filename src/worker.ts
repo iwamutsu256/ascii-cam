@@ -1,10 +1,50 @@
-import { parentPort } from "worker_threads";
+import { parentPort, workerData } from "worker_threads";
 
 // これらの定数と型は、メインスレッドとワーカースレッドで共有されます
 const bytesPerPixel = 3;
 const CHAR_ASPECT_RATIO = 2;
 // 輝度順に並べた70段階のASCII文字セット（明るい→暗い）
 const ASCII_CHARS = " `.-':_,^=;><+!rc*/z?sLTv)J7(|Fi{C}fI31tlu[neoZ5Yxjya]2ESwqkP6h9d4VpOGbUAKXHm8RD#$Bg0MNWQ%&@";
+const EDGE_ASCII_CHARS = " .:-=+*#%@";
+const EDGE_THRESHOLD = 100;
+
+interface WorkerData {
+	isCannyMode: boolean;
+}
+
+const { isCannyMode } = (workerData ?? { isCannyMode: false }) as WorkerData;
+
+function calculateEdgeStrength(
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	frame: Buffer,
+): number {
+	const topLeft = getBrightnessAt(x - 1, y - 1, width, height, frame) ?? 0;
+	const top = getBrightnessAt(x, y - 1, width, height, frame) ?? 0;
+	const topRight = getBrightnessAt(x + 1, y - 1, width, height, frame) ?? 0;
+	const left = getBrightnessAt(x - 1, y, width, height, frame) ?? 0;
+	const right = getBrightnessAt(x + 1, y, width, height, frame) ?? 0;
+	const bottomLeft = getBrightnessAt(x - 1, y + 1, width, height, frame) ?? 0;
+	const bottom = getBrightnessAt(x, y + 1, width, height, frame) ?? 0;
+	const bottomRight = getBrightnessAt(x + 1, y + 1, width, height, frame) ?? 0;
+
+	const gx =
+		(topRight + 2 * right + bottomRight) -
+		(topLeft + 2 * left + bottomLeft);
+	const gy =
+		(bottomLeft + 2 * bottom + bottomRight) -
+		(topLeft + 2 * top + topRight);
+
+	return Math.hypot(gx, gy);
+}
+
+function getEdgeCharacter(edgeStrength: number): string {
+	const normalized = Math.min(1, edgeStrength / 340);
+	const index = Math.floor(normalized * (EDGE_ASCII_CHARS.length - 1));
+	return EDGE_ASCII_CHARS[index] ?? "@";
+}
 
 interface PixelState {
 	char: string;
@@ -47,6 +87,7 @@ function renderDiffFrame(
 	previousState: (PixelState | null)[][],
 	width: number,
 	height: number,
+	isCannyMode: boolean,
 ): string {
 	const commands: string[] = [];
 	let lastSetR = -1;
@@ -62,70 +103,43 @@ function renderDiffFrame(
 		for (let x = 0; x < width; x++) {
 			const bufferY = y * CHAR_ASPECT_RATIO;
 			const offset = (bufferY * width + x) * bytesPerPixel;
-			const r = currentFrame[offset]!;
-			const g = currentFrame[offset + 1]!;
-			const b = currentFrame[offset + 2]!;
 			let char: string;
-			let finalR: number, finalG: number, finalB: number;
+			let finalR = 0;
+			let finalG = 0;
+			let finalB = 0;
 
-			// --- ピクセル値の検証と処理 ---
-			const isValidPixel = (r >= 0 && r <= 255) && (g >= 0 && g <= 255) && (b >= 0 && b <= 255);
-
-			if (isValidPixel) {
-				// --- ピクセルが有効な場合の通常の処理 ---
-				const currentBrightness = 0.299 * r + 0.587 * g + 0.114 * b;
-				const charIndex = Math.floor(
-					(currentBrightness / 255) * (ASCII_CHARS.length - 1),
+			if (isCannyMode) {
+				const edgeStrength = calculateEdgeStrength(
+					x,
+					bufferY,
+					width,
+					height,
+					currentFrame,
 				);
-				char = ASCII_CHARS[charIndex]!;
-
-				// --- 形状を考慮した文字選択（簡易エッジ検出） ---
-				const EDGE_THRESHOLD = 50; // エッジと判定する輝度差の閾値
-
-				const rightBrightness = getBrightnessAt(x + 1, bufferY, width, height, currentFrame) ?? currentBrightness;
-				const leftBrightness = getBrightnessAt(x - 1, bufferY, width, height, currentFrame) ?? currentBrightness;
-				const downBrightness = getBrightnessAt(x, bufferY + CHAR_ASPECT_RATIO, width, height, currentFrame) ?? currentBrightness;
-				const upBrightness = getBrightnessAt(x, bufferY - CHAR_ASPECT_RATIO, width, height, currentFrame) ?? currentBrightness;
-
-				// 斜め方向の輝度も取得
-				const topLeftBrightness = getBrightnessAt(x - 1, bufferY - CHAR_ASPECT_RATIO, width, height, currentFrame) ?? currentBrightness;
-				const topRightBrightness = getBrightnessAt(x + 1, bufferY - CHAR_ASPECT_RATIO, width, height, currentFrame) ?? currentBrightness;
-				const bottomLeftBrightness = getBrightnessAt(x - 1, bufferY + CHAR_ASPECT_RATIO, width, height, currentFrame) ?? currentBrightness;
-				const bottomRightBrightness = getBrightnessAt(x + 1, bufferY + CHAR_ASPECT_RATIO, width, height, currentFrame) ?? currentBrightness;
-
-				const horizontalDiff = Math.abs(rightBrightness - leftBrightness);
-				const verticalDiff = Math.abs(downBrightness - upBrightness);
-				const backslashDiff = Math.abs(topLeftBrightness - bottomRightBrightness); // '\'方向の差
-				const forwardslashDiff = Math.abs(topRightBrightness - bottomLeftBrightness); // '/'方向の差
-
-				const HORIZONTAL_CHARS = ".-_="; // 水平線用の文字セット（明るい→暗い）
-				const VERTICAL_CHARS = ":|l!I";   // 垂直線用の文字セット（明るい→暗い）
-				const FORWARD_SLASH_CHARS = "/vr"; // '/'用の文字セット
-				const BACK_SLASH_CHARS = "\\zJ";  // '\'用の文字セット
-
-				// 最も差が大きい方向を検出
-				const maxDiff = Math.max(horizontalDiff, verticalDiff, backslashDiff, forwardslashDiff);
-
-				if (maxDiff > EDGE_THRESHOLD) {
-					let edgeChars: string;
-					if (maxDiff === verticalDiff) { // 垂直方向の変化が最も強い -> 水平な線
-						edgeChars = HORIZONTAL_CHARS;
-					} else if (maxDiff === horizontalDiff) { // 水平方向の変化が最も強い -> 垂直な線
-						edgeChars = VERTICAL_CHARS;
-					} else if (maxDiff === backslashDiff) { // '\'方向の変化が最も強い
-						edgeChars = BACK_SLASH_CHARS;
-					} else { // '/'方向の変化が最も強い
-						edgeChars = FORWARD_SLASH_CHARS;
-					}
-					const edgeCharIndex = Math.floor((currentBrightness / 255) * (edgeChars.length - 1));
-					char = edgeChars[edgeCharIndex]!;
+				if (edgeStrength > EDGE_THRESHOLD) {
+					char = getEdgeCharacter(edgeStrength);
+				} else {
+					char = " ";
 				}
-				finalR = r; finalG = g; finalB = b;
 			} else {
-				// --- ピクセルが無効な場合の安全な処理 ---
-				// ターミナルを破壊しないよう、黒いスペースとして扱う
-				char = " ";
-				finalR = 0; finalG = 0; finalB = 0;
+				const r = currentFrame[offset]!;
+				const g = currentFrame[offset + 1]!;
+				const b = currentFrame[offset + 2]!;
+				const isValidPixel =
+					r >= 0 && r <= 255 && g >= 0 && g <= 255 && b >= 0 && b <= 255;
+
+				if (isValidPixel) {
+					const currentBrightness = 0.299 * r + 0.587 * g + 0.114 * b;
+					const charIndex = Math.floor(
+						(currentBrightness / 255) * (ASCII_CHARS.length - 1),
+					);
+					char = ASCII_CHARS[charIndex]!;
+					finalR = r;
+					finalG = g;
+					finalB = b;
+				} else {
+					char = " ";
+				}
 			}
 
 			const previousPixel = previousState[y]![x];
@@ -139,11 +153,13 @@ function renderDiffFrame(
 			) {
 				commands.push(`\x1B[${y + 1};${x + 1}H`);
 
-				if (finalR !== lastSetR || finalG !== lastSetG || finalB !== lastSetB) {
-					commands.push(`\x1B[38;2;${finalR};${finalG};${finalB}m`);
-					lastSetR = finalR;
-					lastSetG = finalG;
-					lastSetB = finalB;
+				if (!isCannyMode) {
+					if (finalR !== lastSetR || finalG !== lastSetG || finalB !== lastSetB) {
+						commands.push(`\x1B[38;2;${finalR};${finalG};${finalB}m`);
+						lastSetR = finalR;
+						lastSetG = finalG;
+						lastSetB = finalB;
+					}
 				}
 				commands.push(char);
 				previousState[y]![x] = { char, r: finalR, g: finalG, b: finalB };
@@ -172,6 +188,7 @@ parentPort.on(
 			previousFrameState,
 			width,
 			height,
+			isCannyMode,
 		);
 
 		// 処理結果をメインスレッドに返します
