@@ -57,6 +57,9 @@ function listCameraDevices(): Promise<CameraDevice[]> {
 		process.stdout.on("data", (data) => (output += data));
 		process.stderr.on("data", (data) => (output += data));
 
+		// 'spawn ENOENT' のような起動時エラーを捕捉する
+		process.on("error", reject);
+
 		process.on("close", (code) => {
 			const devices: CameraDevice[] = [];
 			if (os === "linux") {
@@ -198,13 +201,15 @@ function getVideoInfo(filePath: string): Promise<VideoInfo> {
 			"-show_streams",
 			filePath,
 		]);
-
 		let outputJson = "";
 		ffprobeProcess.stdout.on("data", (chunk) => (outputJson += chunk));
 		ffprobeProcess.stderr.on("data", (chunk) => {
 			// エラーはデバッグに役立つ可能性がある
 			// console.error(`ffprobe stderr: ${chunk}`);
 		});
+
+		// 'spawn ENOENT' のような起動時エラーを捕捉する
+		ffprobeProcess.on("error", reject);
 
 		ffprobeProcess.on("close", (code) => {
 			if (code !== 0) {
@@ -297,6 +302,20 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 		"-",
 	];
 	const ffmpegProcess = spawn(ffmpegPath, ffmpegArgs);
+
+	// 'spawn ENOENT' のような起動時エラーを捕捉する
+	ffmpegProcess.on("error", (err: NodeJS.ErrnoException) => {
+		// このエラーはストリームが開始される前に発生する
+		cleanup(); // 先にターミナルを元に戻す
+		console.error(`\n[ascii-cam] エラー: ffmpegの起動に失敗しました。`);
+		if (err.code === "ENOENT") {
+			console.error(`  原因: '${ffmpegPath}' コマンドが見つかりませんでした。`);
+			console.error("\n  ffmpegがインストールされ、環境変数PATHに正しく設定されているか確認してください。");
+		} else {
+			console.error(`  原因: ${err.message}`);
+		}
+		process.exit(1);
+	});
 
 	let buffer = Buffer.alloc(0);
 	let frameCount = 0;
@@ -475,8 +494,14 @@ async function main() {
 	}
 }
 
-main().catch((err) => {
+main().catch((err: NodeJS.ErrnoException) => {
 	cleanup(); // エラー時もクリーンアップを試みる
-	console.error("\nAn unexpected error occurred:", err.message);
+	if (err.code === "ENOENT") {
+		console.error(`\n[ascii-cam] エラー: コマンドの実行に失敗しました。`);
+		console.error(`  原因: '${err.path}' コマンドが見つかりませんでした。`);
+		console.error("\n  ffmpegがインストールされ、環境変数PATHに正しく設定されているか確認してください。");
+	} else {
+		console.error("\n予期せぬエラーが発生しました:", err.message);
+	}
 	process.exit(1);
 });
