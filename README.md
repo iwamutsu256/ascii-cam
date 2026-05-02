@@ -110,3 +110,56 @@ npm install
         ```bash
         npm start -- --canny ./my-video.mp4
         ```
+
+    - **Face API 顔検出 + Canny モード:**
+
+        ```bash
+        npm start -- --face-canny camera
+        ```
+
+        または
+
+        ```bash
+        npm start -- --face-canny ./my-video.mp4
+        ```
+
+        このモードでは、顔領域検出を `face-api` 系で行い、検出した顔の周辺に絞って Canny エッジを描画します。
+
+        #### ⚠️ 事前準備: 顔検出モデルの配置
+
+        この機能を使用するには、事前に顔検出モデルファイルをダウンロードし、配置する必要があります。
+
+        1.  **モデルのダウンロード**:
+            `face-api.js` で使用されている `tiny_face_detector` のモデルが必要です。
+            face-api.js/weights から以下のファイルをダウンロードしてください。
+            - `tiny_face_detector_model-weights_manifest.json`
+            - `tiny_face_detector_model.bin`
+
+        2.  **モデルの配置**:
+            ダウンロードしたファイルを、プロジェクトのルートディレクトリに `models` という名前のフォルダを作成し、その中に配置してください。
+
+            ```
+            ascii-cam/
+            ├── models/
+            │   ├── tiny_face_detector_model-weights_manifest.json
+            │   └── tiny_face_detector_model.bin
+            ├── src/
+            ...
+            ```
+
+        3.  **(オプション) パスの指定**:
+            `models` フォルダ以外の場所にモデルを配置したい場合は、環境変数 `FACE_API_MODEL_PATH` でモデルファイルが格納されているディレクトリのパスを指定できます。
+
+        ```bash
+        # Linux / macOS
+        export FACE_API_MODEL_PATH=/path/to/face-api-models
+        npm start -- --face-canny camera
+        ```
+
+        Windows のコマンドプロンプトや PowerShell では、以下のように環境変数を設定します。
+
+        ```powershell
+        # PowerShell
+        $env:FACE_API_MODEL_PATH="C:\path\to\face-api-models"
+        npm start -- --face-canny camera
+        ```

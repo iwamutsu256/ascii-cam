@@ -20,6 +20,13 @@
 		"url": "https://github.com/iwamutsu256/ascii-cam/issues"
 	},
 	"homepage": "https://github.com/iwamutsu256/ascii-cam#readme",
+	"dependencies": {
+		"@tensorflow/tfjs": "^4.21.0",
+		"@tensorflow/tfjs-backend-cpu": "^4.21.0",
+		"@tensorflow/tfjs-node": "npm:@tensorflow/tfjs@^4.21.0",
+		"@vladmandic/face-api": "^1.7.12",
+		"@napi-rs/canvas": "^0.1.100"
+	},
 	"devDependencies": {
 		"@types/node": "^20.14.9",
 		"ts-node": "^10.9.2",

@@ -1,4 +1,35 @@
 import { parentPort, workerData } from "worker_threads";
+import { Canvas, Image, ImageData, createCanvas } from "@napi-rs/canvas";
+import * as tf from "@tensorflow/tfjs";
+import "@tensorflow/tfjs-backend-cpu";
+// Use the specific Node.js bundle for face-api.js that is compatible with the CPU backend.
+// This avoids issues with browser-specific code (like TextEncoder polyfills) in the ESM bundle.
+// We must use `require` here because the package.json's "exports" field prevents direct ESM import of this file.
+// `createRequire` allows us to use the CJS `require` mechanism within an ESM module.
+import { createRequire } from "module";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const require = createRequire(import.meta.url);
+const faceapi = require("@vladmandic/face-api/dist/face-api.node.js");
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// The Canvas constructor from @napi-rs/canvas requires width and height,
+// but face-api.js, designed for browsers, might try to instantiate it without arguments.
+// This wrapper class intercepts such calls and provides default dimensions (1x1)
+// to prevent a native crash inside @napi-rs/canvas.
+class PatchedCanvas extends Canvas {
+	constructor(width?: number, height?: number) {
+		super(width ?? 1, height ?? 1);
+	}
+}
+
+faceapi.env.monkeyPatch({
+	Canvas: PatchedCanvas as any,
+	Image: Image as any,
+	ImageData: ImageData as any,
+});
 
 // これらの定数と型は、メインスレッドとワーカースレッドで共有されます
 const bytesPerPixel = 3;
@@ -10,12 +41,151 @@ const EDGE_THRESHOLD = 100;
 
 interface WorkerData {
 	isCannyMode: boolean;
+	isFaceApiMode?: boolean;
 }
 
-const { isCannyMode } = (workerData ?? { isCannyMode: false }) as WorkerData;
+const { isCannyMode, isFaceApiMode = false } = (workerData ?? {
+	isCannyMode: false,
+	isFaceApiMode: false,
+}) as WorkerData;
 
 const EDGE_LOW_THRESHOLD = 40;
 const EDGE_HIGH_THRESHOLD = 90;
+const FACE_DETECTION_INTERVAL = 3;
+const FACE_MISS_TOLERANCE = 4;
+const FACE_MODEL_PATH = process.env.FACE_API_MODEL_PATH ?? path.join(__dirname, "../models");
+
+interface FaceBox {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+let faceApiReady = false;
+let lastFaceBox: FaceBox | null = null;
+let faceMissCount = 0;
+let faceFrameCount = 0;
+
+const faceApiInitPromise = isFaceApiMode
+	// initFaceApi()が失敗した場合、このPromiseはrejectされた状態になる。
+	// このエラーは、後続の processFrame() 内の `await faceApiInitPromise` で捕捉され、
+	// メインスレッドの 'error' イベントハンドラに正しく伝播される。
+	? initFaceApi()
+	: Promise.resolve();
+
+async function initFaceApi() {
+	// We explicitly use the pure JavaScript CPU backend ('cpu') to ensure compatibility
+	// on systems (like Windows) without the native build tools required by '@tensorflow/tfjs-node'.
+	// This may cause TensorFlow.js to log a suggestion to install the native backend,
+	// which is expected and can be safely ignored.
+	await tf.setBackend("cpu");
+	await tf.ready();
+	await faceapi.nets.tinyFaceDetector.loadFromDisk(FACE_MODEL_PATH);
+	faceApiReady = true;
+}
+
+function createImageDataFromRGB(frame: Buffer, width: number, height: number): ImageData {
+	const rgba = new Uint8ClampedArray(width * height * 4);
+	for (let i = 0, j = 0; i < frame.length; i += 3, j += 4) {
+		rgba[j] = frame[i]!;
+		rgba[j + 1] = frame[i + 1]!;
+		rgba[j + 2] = frame[i + 2]!;
+		rgba[j + 3] = 255;
+	}
+	return new ImageData(rgba, width, height);
+}
+
+async function detectFaceBox(frame: Buffer, width: number, height: number): Promise<FaceBox | null> {
+	if (!faceApiReady) {
+		return null;
+	}
+
+	const canvas = createCanvas(width, height);
+	const ctx = canvas.getContext("2d");
+	ctx.putImageData(createImageDataFromRGB(frame, width, height), 0, 0);
+
+	const detections = await faceapi
+		.detectAllFaces(canvas as any, new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 }));
+
+	if (!detections || detections.length === 0) {
+		return null;
+	}
+
+	let best = detections[0]!;
+	for (const detection of detections) {
+		if (detection.box.width * detection.box.height > best.box.width * best.box.height) {
+			best = detection;
+		}
+	}
+
+	return expandFaceBox(
+		{
+			x: best.box.x,
+			y: best.box.y,
+			width: best.box.width,
+			height: best.box.height,
+		},
+		width,
+		height,
+	);
+}
+
+function expandFaceBox(box: FaceBox, width: number, height: number): FaceBox {
+	const minFaceSize = Math.min(width, height) * 0.8;
+	const expandedWidth = Math.max(box.width * 1.3, minFaceSize);
+	const expandedHeight = Math.max(box.height * 1.3, minFaceSize);
+	const centerX = box.x + box.width / 2;
+	const centerY = box.y + box.height / 2;
+	const x = Math.max(0, Math.min(width - expandedWidth, centerX - expandedWidth / 2));
+	const y = Math.max(0, Math.min(height - expandedHeight, centerY - expandedHeight / 2));
+	return {
+		x: Math.round(x),
+		y: Math.round(y),
+		width: Math.round(expandedWidth),
+		height: Math.round(expandedHeight),
+	};
+}
+
+function buildFaceMask(width: number, height: number, faceBox: FaceBox): Uint8Array {
+	const mask = new Uint8Array(width * height);
+	for (let y = faceBox.y; y < faceBox.y + faceBox.height; y++) {
+		if (y < 0 || y >= height) continue;
+		for (let x = faceBox.x; x < faceBox.x + faceBox.width; x++) {
+			if (x < 0 || x >= width) continue;
+			mask[y * width + x] = 1;
+		}
+	}
+	return mask;
+}
+
+async function getFaceMask(frame: Buffer, width: number, height: number): Promise<Uint8Array | null> {
+	if (!faceApiReady) {
+		return null;
+	}
+
+	faceFrameCount += 1;
+	const shouldDetect = !lastFaceBox || faceFrameCount % FACE_DETECTION_INTERVAL === 1;
+
+	if (shouldDetect) {
+		const detected = await detectFaceBox(frame, width, height);
+		if (detected) {
+			lastFaceBox = detected;
+			faceMissCount = 0;
+		} else {
+			faceMissCount += 1;
+			if (faceMissCount >= FACE_MISS_TOLERANCE) {
+				lastFaceBox = null;
+			}
+		}
+	}
+
+	if (!lastFaceBox) {
+		return null;
+	}
+
+	return buildFaceMask(width, height, lastFaceBox);
+}
 
 function buildGrayscale(width: number, height: number, frame: Buffer): Float32Array {
 	const gray = new Float32Array(width * height);
@@ -310,6 +480,8 @@ function renderDiffFrame(
 	width: number,
 	height: number,
 	isCannyMode: boolean,
+	isFaceApiMode: boolean,
+	faceMask: Uint8Array | null,
 ): string {
 	const commands: string[] = [];
 	let lastSetR = -1;
@@ -345,7 +517,10 @@ function renderDiffFrame(
 				const bottomY = Math.min(height - 1, bufferY + 1);
 				const topIndex = topY * width + x;
 				const bottomIndex = bottomY * width + x;
-				if (edgeMask[topIndex] || edgeMask[bottomIndex]) {
+				const hasFaceMask =
+					!isFaceApiMode ||
+					(faceMask ? (faceMask[topIndex] || faceMask[bottomIndex]) : false);
+				if (hasFaceMask && (edgeMask[topIndex] || edgeMask[bottomIndex])) {
 					const chosenIndex = edgeMask[topIndex] ? topIndex : bottomIndex;
 					char = getEdgeCharacter(gradient.direction[chosenIndex]!);
 				} else {
@@ -406,22 +581,34 @@ if (!parentPort) {
 	throw new Error("This script must be run as a worker thread.");
 }
 
-// メインスレッドからのメッセージを待ち受けます
+async function processFrame(
+	frame: Buffer,
+	width: number,
+	height: number,
+): Promise<void> {
+	let faceMask: Uint8Array | null = null;
+	if (isFaceApiMode) {
+		await faceApiInitPromise;
+		faceMask = await getFaceMask(frame, width, height);
+	}
+
+	const asciiCommands = renderDiffFrame(
+		frame,
+		previousFrameState,
+		width,
+		height,
+		isCannyMode,
+		isFaceApiMode,
+		faceMask,
+	);
+
+	parentPort!.postMessage(asciiCommands);
+}
+
 parentPort.on(
 	"message",
-	(msg: { frame: Buffer; width: number; height: number }) => {
+	async (msg: { frame: Buffer; width: number; height: number }) => {
 		const { frame, width, height } = msg;
-
-		// CPU負荷の高い処理を実行します
-		const asciiCommands = renderDiffFrame(
-			frame,
-			previousFrameState,
-			width,
-			height,
-			isCannyMode,
-		);
-
-		// 処理結果をメインスレッドに返します
-		parentPort!.postMessage(asciiCommands);
+		await processFrame(frame, width, height);
 	},
 );

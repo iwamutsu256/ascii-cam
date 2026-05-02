@@ -259,9 +259,12 @@ function cleanup() {
 
 function parseCliArgs() {
 	const rawArgs = process.argv.slice(2);
-	const isCannyMode = rawArgs.includes("--canny");
-	const filteredArgs = rawArgs.filter((arg) => arg !== "--canny");
-	return { isCannyMode, filteredArgs };
+	const isFaceApiMode = rawArgs.includes("--face-canny");
+	const isCannyMode = rawArgs.includes("--canny") || isFaceApiMode;
+	const filteredArgs = rawArgs.filter(
+		(arg) => arg !== "--canny" && arg !== "--face-canny",
+	);
+	return { isCannyMode, isFaceApiMode, filteredArgs };
 }
 
 /**
@@ -272,10 +275,11 @@ async function playStream(
 	sourceAspectRatio: number,
 	isCameraMode: boolean,
 	isCannyMode: boolean,
+	isFaceApiMode: boolean,
 ) {
 	// --- ターミナルサイズに基づいた動的な値の計算 ---
-	const terminalCols = process.stdout.columns;
-	const terminalRows = process.stdout.rows - 1;
+	const terminalCols = process.stdout.columns || 80;
+	const terminalRows = Math.max((process.stdout.rows || 25) - 1, 1);
 
 	const widthBasedOnCols = terminalCols;
 	const heightBasedOnCols = widthBasedOnCols / sourceAspectRatio;
@@ -333,7 +337,7 @@ async function playStream(
 	// --- Worker Threadと描画ループのセットアップ ---
 	// CPU負荷の高い処理を別スレッドに逃がす
 	const worker = new Worker(new URL("./worker.js", import.meta.url), {
-		workerData: { isCannyMode },
+		workerData: { isCannyMode, isFaceApiMode },
 	});
 	let isWorkerBusy = false;
 
@@ -351,25 +355,21 @@ async function playStream(
 			if (ffmpegFinished && !isWorkerBusy && buffer.length === 0) {
 				cleanup();
 				worker.terminate();
-				// 1フレームも描画されずに終了し、かつstderrに何か出力があった場合のエラー表示
-				if (frameCount === 0 && stderrOutput.length > 0) {
-					console.error(
-						"\n[ascii-cam] Error: ffmpeg failed to start the camera stream.",
-					);
-					console.error(
-						"Below is the output from ffmpeg, which may explain why:",
-					);
-					console.error(
-						"---------------------------------------------------------",
-					);
-					console.error(stderrOutput);
-					console.error(
-						"---------------------------------------------------------",
-					);
+				// 1フレームも描画されずに終了した場合のエラー表示
+				if (frameCount === 0) {
+					console.error("\n[ascii-cam] Error: ffmpeg did not produce any frames.");
+					if (stderrOutput.length > 0) {
+						console.error("Below is the output from ffmpeg, which may explain why:");
+						console.error("---------------------------------------------------------");
+						console.error(stderrOutput);
+						console.error("---------------------------------------------------------");
+					}
 					console.error(
 						"Common issues include:\n" +
-							"  - Incorrect camera device index. Try specifying another index, e.g., 'npm start -- camera 1'.\n" +
-							"  - Lack of permissions (On macOS, check System Settings > Privacy & Security > Camera).",
+							"  - The selected camera could not be opened.\n" +
+							"  - Another application is using the camera.\n" +
+							"  - Camera permission is denied.\n" +
+							"  - The ffmpeg dshow device name is incorrect.",
 					);
 				}
 			}
@@ -396,6 +396,7 @@ async function playStream(
 		const frame = buffer.subarray(0, frameSize);
 		buffer = buffer.subarray(frameSize);
 
+
 		// バックプレッシャーで停止していたストリームを再開
 		if (ffmpegProcess.stdout.isPaused() && buffer.length < maxBufferSize) {
 			ffmpegProcess.stdout.resume();
@@ -417,9 +418,10 @@ async function playStream(
 		processNextFrame();
 	});
 
+
 	ffmpegProcess.stderr.on("data", (data) => {
-		// エラー内容を保持しておく
-		stderrOutput += data.toString();
+		const text = data.toString();
+		stderrOutput += text;
 	});
 
 	ffmpegProcess.on("close", (code) => {
@@ -444,8 +446,30 @@ async function playStream(
 	});
 
 	worker.on("error", (err) => {
-		console.error("Worker thread error:", err);
 		cleanup();
+		console.error("\n[ascii-cam] An error occurred in the worker thread:");
+		console.error(err);
+
+		// face-apiのモデルロード失敗に関するヒントを追加
+		if (err.message.includes("loadFromDisk") || err.message.includes("ENOENT")) {
+			console.error("\n[Hint] This might be due to missing face-api.js models.");
+			console.error(
+				"Please ensure the model files are placed in the 'models' directory at the project root, or specify the path using the 'FACE_API_MODEL_PATH' environment variable.",
+			);
+			console.error("See README.md for more details on setting up face detection models.");
+		}
+		process.exit(1);
+	});
+
+	worker.on("exit", (code) => {
+		if (code !== 0) {
+			console.error("[ascii-cam] Worker exited unexpectedly with code:", code);
+		}
+	});
+
+	process.on("uncaughtException", (err) => {
+		cleanup();
+		console.error("[ascii-cam] uncaught exception:", err);
 		process.exit(1);
 	});
 
@@ -456,6 +480,7 @@ async function playStream(
 	});
 
 	// アニメーションを開始する前に、一度だけ画面をクリアする
+	process.stdout.write("\x1B[?1049h\x1B[?25l");
 	process.stdout.write("\x1B[2J");
 }
 
@@ -499,7 +524,7 @@ async function selectCameraDevice(): Promise<CameraDevice | null> {
 }
 
 async function main() {
-	const { isCannyMode, filteredArgs } = parseCliArgs();
+	const { isCannyMode, isFaceApiMode, filteredArgs } = parseCliArgs();
 	const inputSource = filteredArgs[0];
 
 	if (!inputSource || inputSource.toLowerCase() === "camera") {
@@ -512,7 +537,7 @@ async function main() {
 		const inputArgs = getCameraFfmpegArgs(selectedDevice.id);
 		// カメラの入力解像度をffmpegのデフォルトに任せるため、
 		// 一般的なHDウェブカメラのアスペクト比である16:9を仮定する
-		await playStream(inputArgs, 16 / 9, true, isCannyMode);
+		await playStream(inputArgs, 16 / 9, true, isCannyMode, isFaceApiMode);
 	} else {
 		// ファイルモード
 		const videoPath = inputSource;
@@ -522,7 +547,7 @@ async function main() {
 		}
 		const videoInfo = await getVideoInfo(videoPath);
 		const inputArgs = ["-i", videoPath];
-		await playStream(inputArgs, videoInfo.aspectRatio, false, isCannyMode);
+		await playStream(inputArgs, videoInfo.aspectRatio, false, isCannyMode, isFaceApiMode);
 	}
 }
 
