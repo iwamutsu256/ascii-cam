@@ -65,9 +65,9 @@
 
 ### フェーズ8：最適化・発展
 
-- [ ] fps改善
-- [ ] 解像度調整
-- [ ] Worker Threadsなど
+- [x] fps改善
+- [x] 解像度調整
+- [x] Worker Threadsなど
 
 ---
 
