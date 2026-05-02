@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import { existsSync } from "fs";
 import { platform } from "os";
+import { Worker } from "worker_threads";
 import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 
@@ -20,13 +21,6 @@ const ASCII_CHARS = " .,:;i1tfLCG08@";
 
 interface VideoInfo {
 	aspectRatio: number;
-}
-
-interface PixelState {
-	char: string;
-	r: number;
-	g: number;
-	b: number;
 }
 
 interface CameraDevice {
@@ -255,73 +249,6 @@ function getVideoInfo(filePath: string): Promise<VideoInfo> {
 }
 
 /**
- * 前のフレームとの差分を検出し、更新に必要なANSIエスケープコードのみを生成する
- * @param currentFrame 現在のフレームのBufferデータ
- * @param previousState 前のフレームの状態を保持する2次元配列
- * @param width フレームの幅
- * @param height フレームの高さ
- * @returns ターミナルを更新するためのANSIエスケープコード文字列
- */
-function renderDiffFrame(
-	currentFrame: Buffer,
-	previousState: (PixelState | null)[][],
-	width: number,
-	height: number,
-): string {
-	const commands: string[] = [];
-	let lastSetR = -1;
-	let lastSetG = -1;
-	let lastSetB = -1;
-
-	const displayHeight = Math.floor(height / CHAR_ASPECT_RATIO);
-
-	for (let y = 0; y < displayHeight; y++) {
-		if (!previousState[y]) {
-			previousState[y] = [];
-		}
-		for (let x = 0; x < width; x++) {
-			const bufferY = y * CHAR_ASPECT_RATIO;
-			const offset = (bufferY * width + x) * bytesPerPixel;
-			const r = currentFrame[offset]!;
-			const g = currentFrame[offset + 1]!;
-			const b = currentFrame[offset + 2]!;
-
-			// RGBから輝度（明るさ）を計算 (簡易的な加重平均)
-			const brightness = 0.299 * r + 0.587 * g + 0.114 * b;
-			const charIndex = Math.floor(
-				(brightness / 255) * (ASCII_CHARS.length - 1),
-			);
-			const char = ASCII_CHARS[charIndex]!;
-
-			const previousPixel = previousState[y]![x];
-
-			// ピクセル（文字または色）が前のフレームから変化した場合のみ描画処理を行う
-			if (
-				!previousPixel ||
-				char !== previousPixel.char ||
-				r !== previousPixel.r ||
-				g !== previousPixel.g ||
-				b !== previousPixel.b
-			) {
-				// カーソルを目的の位置に移動 (ANSIエスケープコードは1ベース)
-				commands.push(`\x1B[${y + 1};${x + 1}H`);
-
-				// 色が最後に設定した色と違う場合のみ、色指定コードを送信
-				if (r !== lastSetR || g !== lastSetG || b !== lastSetB) {
-					commands.push(`\x1B[38;2;${r};${g};${b}m`);
-					lastSetR = r;
-					lastSetG = g;
-					lastSetB = b;
-				}
-				commands.push(char); // 新しい文字を描画
-				previousState[y]![x] = { char, r, g, b }; // 現在の状態を保存
-			}
-		}
-	}
-	return commands.join("");
-}
-
-/**
  * ターミナルの状態を復元するクリーンアップ関数
  */
 function cleanup() {
@@ -357,18 +284,6 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 	const frameSize = width * height * bytesPerPixel;
 	const maxBufferSize = frameSize * MAX_BUFFERED_FRAMES; // バッファの最大サイズ(byte)
 
-	// 差分描画のために、前のフレームの状態を保持する配列
-	const previousFrameState: (PixelState | null)[][] = [];
-
-	// --- プロセス起動とイベントハンドラ設定 ---
-
-	// 代替スクリーンバッファに切り替え、カーソルを非表示にする
-	process.stdout.write("\x1B[?1049h\x1B[?25l");
-	process.on("SIGINT", () => {
-		cleanup();
-		process.exit(0);
-	});
-
 	const ffmpegArgs = [
 		...inputArgs, // カメラまたはファイルの引数を展開
 		"-r", // フレームレートを設定
@@ -388,12 +303,78 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 	let ffmpegFinished = false;
 	let stderrOutput = ""; // ffmpegのエラー出力を保持する変数
 
+	// --- Worker Threadと描画ループのセットアップ ---
+	// CPU負荷の高い処理を別スレッドに逃がす
+	const worker = new Worker(new URL("./worker.js", import.meta.url));
+	let isWorkerBusy = false;
+
+	/**
+	 * バッファにフレームがあれば、最新のものをWorkerに送って処理させる
+	 */
+	const processNextFrame = () => {
+		// Workerが処理中か、処理すべきデータがなければ何もしない
+		if (isWorkerBusy || buffer.length < frameSize) {
+			// ffmpegが終了しており、バッファも空で、Workerも仕事中でなければ、ここで完全に終了
+			if (ffmpegFinished && !isWorkerBusy && buffer.length === 0) {
+				cleanup();
+				worker.terminate();
+				// 1フレームも描画されずに終了し、かつstderrに何か出力があった場合のエラー表示
+				if (frameCount === 0 && stderrOutput.length > 0) {
+					console.error(
+						"\n[ascii-cam] Error: ffmpeg failed to start the camera stream.",
+					);
+					console.error(
+						"Below is the output from ffmpeg, which may explain why:",
+					);
+					console.error(
+						"---------------------------------------------------------",
+					);
+					console.error(stderrOutput);
+					console.error(
+						"---------------------------------------------------------",
+					);
+					console.error(
+						"Common issues include:\n" +
+							"  - Incorrect camera device index. Try specifying another index, e.g., 'npm start -- camera 1'.\n" +
+							"  - Lack of permissions (On macOS, check System Settings > Privacy & Security > Camera).",
+					);
+				}
+			}
+			return;
+		}
+
+		isWorkerBusy = true;
+
+		// 遅延が蓄積している場合、古いフレームを破棄して最新のものだけを処理する
+		const numFramesBuffered = Math.floor(buffer.length / frameSize);
+		if (numFramesBuffered > 1) {
+			const lastFrameStartIndex = (numFramesBuffered - 1) * frameSize;
+			buffer = buffer.subarray(lastFrameStartIndex);
+		}
+
+		const frame = buffer.subarray(0, frameSize);
+		buffer = buffer.subarray(frameSize);
+
+		// バックプレッシャーで停止していたストリームを再開
+		if (ffmpegProcess.stdout.isPaused() && buffer.length < maxBufferSize) {
+			ffmpegProcess.stdout.resume();
+		}
+
+		frameCount++;
+		worker.postMessage({ frame, width, height });
+	};
+
+	// --- プロセス起動とイベントハンドラ設定 ---
+	// 代替スクリーンバッファに切り替え、カーソルを非表示にする
+	process.stdout.write("\x1B[?1049h\x1B[?25l");
 	ffmpegProcess.stdout.on("data", (chunk) => {
 		buffer = Buffer.concat([buffer, chunk]);
 		// バッファが大きくなりすぎたら、ストリームを一時停止して背圧をかける
 		if (buffer.length > maxBufferSize) {
 			ffmpegProcess.stdout.pause();
 		}
+		// 新しいデータが来たので、処理を試みる
+		processNextFrame();
 	});
 
 	ffmpegProcess.stderr.on("data", (data) => {
@@ -405,67 +386,27 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 		ffmpegFinished = true;
 	});
 
-	// --- 描画ループ ---
+	worker.on("message", (asciiCommands: string) => {
+		process.stdout.write(asciiCommands);
+		isWorkerBusy = false; // Workerの処理が完了
+		// すぐに次のフレームの処理を試みる
+		processNextFrame();
+	});
+
+	worker.on("error", (err) => {
+		console.error("Worker thread error:", err);
+		cleanup();
+		process.exit(1);
+	});
+
+	process.on("SIGINT", () => {
+		cleanup();
+		worker.terminate();
+		process.exit(0);
+	});
+
 	// アニメーションを開始する前に、一度だけ画面をクリアする
 	process.stdout.write("\x1B[2J");
-
-	const renderLoop = setInterval(() => {
-		if (buffer.length >= frameSize) {
-			// 処理が追いついていない場合（バッファに複数フレーム溜まっている場合）、
-			// 古いフレームをすべて破棄し、最新の1フレームのみを処理対象とする。
-			// これにより、遅延の蓄積を防ぎ、リアルタイム性を維持する。
-			const numFramesBuffered = Math.floor(buffer.length / frameSize);
-			if (numFramesBuffered > 1) {
-				const lastFrameStartIndex = (numFramesBuffered - 1) * frameSize;
-				buffer = buffer.subarray(lastFrameStartIndex);
-			}
-
-			// バッファの先頭にある（最新の）フレームを処理
-			const frame = buffer.subarray(0, frameSize);
-			buffer = buffer.subarray(frameSize);
-
-			// バッファが減って、ストリームが一時停止中なら再開する
-			if (
-				ffmpegProcess.stdout.isPaused() &&
-				buffer.length < maxBufferSize
-			) {
-				ffmpegProcess.stdout.resume();
-			}
-
-			frameCount++;
-			const asciiCommands = renderDiffFrame(
-				frame,
-				previousFrameState,
-				width,
-				height,
-			);
-			process.stdout.write(asciiCommands);
-		} else if (ffmpegFinished) {
-			cleanup();
-			clearInterval(renderLoop);
-			// 1フレームも描画されずに終了し、かつstderrに何か出力があった場合
-			if (frameCount === 0 && stderrOutput.length > 0) {
-				console.error(
-					"\n[ascii-cam] Error: ffmpeg failed to start the camera stream.",
-				);
-				console.error(
-					"Below is the output from ffmpeg, which may explain why:",
-				);
-				console.error(
-					"---------------------------------------------------------",
-				);
-				console.error(stderrOutput);
-				console.error(
-					"---------------------------------------------------------",
-				);
-				console.error(
-					"Common issues include:\n" +
-						"  - Incorrect camera device index. Try specifying another index, e.g., 'npm start -- camera 1'.\n" +
-						"  - Lack of permissions (On macOS, check System Settings > Privacy & Security > Camera).",
-				);
-			}
-		}
-	}, FRAME_INTERVAL);
 }
 
 /**
