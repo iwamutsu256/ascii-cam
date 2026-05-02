@@ -12,7 +12,7 @@ const ffprobePath = "ffprobe";
 // --- 定数 ---
 const bytesPerPixel = 3; // RGB24なので1ピクセルあたり3バイト (R:1, G:1, B:1)
 const CHAR_ASPECT_RATIO = 2; // ターミナル文字のアスペクト比（高さ/幅）
-const FPS = 15;
+const FPS = 30; // 目標フレームレート
 const MAX_BUFFERED_FRAMES = 30; // バッファに保持する最大のフレーム数（約2秒分）
 
 interface VideoInfo {
@@ -260,7 +260,11 @@ function cleanup() {
 /**
  * 指定された入力ソースでストリーム再生を開始する
  */
-async function playStream(inputArgs: string[], sourceAspectRatio: number) {
+async function playStream(
+	inputArgs: string[],
+	sourceAspectRatio: number,
+	isCameraMode: boolean,
+) {
 	// --- ターミナルサイズに基づいた動的な値の計算 ---
 	const terminalCols = process.stdout.columns;
 	const terminalRows = process.stdout.rows - 1;
@@ -323,6 +327,10 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 	const worker = new Worker(new URL("./worker.js", import.meta.url));
 	let isWorkerBusy = false;
 
+	// --- FPS制御のための変数 ---
+	const frameInterval = 1000 / FPS;
+	let nextFrameTime = 0;
+
 	/**
 	 * バッファにフレームがあれば、最新のものをWorkerに送って処理させる
 	 */
@@ -358,13 +366,21 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 			return;
 		}
 
+		// ファイルモードの初回フレームで、次のフレーム時間を初期化
+		if (!isCameraMode && nextFrameTime === 0) {
+			nextFrameTime = Date.now();
+		}
+
 		isWorkerBusy = true;
 
 		// 遅延が蓄積している場合、古いフレームを破棄して最新のものだけを処理する
-		const numFramesBuffered = Math.floor(buffer.length / frameSize);
-		if (numFramesBuffered > 1) {
-			const lastFrameStartIndex = (numFramesBuffered - 1) * frameSize;
-			buffer = buffer.subarray(lastFrameStartIndex);
+		// カメラモードの場合のみ、リアルタイム性を優先して古いフレームを破棄する
+		if (isCameraMode) {
+			const numFramesBuffered = Math.floor(buffer.length / frameSize);
+			if (numFramesBuffered > 1) {
+				const lastFrameStartIndex = (numFramesBuffered - 1) * frameSize;
+				buffer = buffer.subarray(lastFrameStartIndex);
+			}
 		}
 
 		const frame = buffer.subarray(0, frameSize);
@@ -384,7 +400,6 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 	process.stdout.write("\x1B[?1049h\x1B[?25l");
 	ffmpegProcess.stdout.on("data", (chunk) => {
 		buffer = Buffer.concat([buffer, chunk]);
-		// バッファが大きくなりすぎたら、ストリームを一時停止して背圧をかける
 		if (buffer.length > maxBufferSize) {
 			ffmpegProcess.stdout.pause();
 		}
@@ -399,13 +414,23 @@ async function playStream(inputArgs: string[], sourceAspectRatio: number) {
 
 	ffmpegProcess.on("close", (code) => {
 		ffmpegFinished = true;
+		// ffmpegが終了した後もバッファに残っているフレームを処理するために呼び出す
+		processNextFrame();
 	});
 
 	worker.on("message", (asciiCommands: string) => {
 		process.stdout.write(asciiCommands);
-		isWorkerBusy = false; // Workerの処理が完了
-		// すぐに次のフレームの処理を試みる
-		processNextFrame();
+		isWorkerBusy = false; // Workerの処理が完了したことをマーク
+
+		if (isCameraMode) {
+			// カメラモード: リアルタイム性を優先し、即座に次のフレーム処理へ
+			processNextFrame();
+		} else {
+			// ファイルモード: FPSを維持するために、次のフレーム時間を計算して待機
+			nextFrameTime += frameInterval;
+			const delay = Math.max(0, nextFrameTime - Date.now());
+			setTimeout(processNextFrame, delay);
+		}
 	});
 
 	worker.on("error", (err) => {
@@ -476,7 +501,7 @@ async function main() {
 		const inputArgs = getCameraFfmpegArgs(selectedDevice.id);
 		// カメラの入力解像度をffmpegのデフォルトに任せるため、
 		// 一般的なHDウェブカメラのアスペクト比である16:9を仮定する
-		await playStream(inputArgs, 16 / 9);
+		await playStream(inputArgs, 16 / 9, true);
 	} else {
 		// ファイルモード
 		const videoPath = inputSource;
@@ -486,7 +511,7 @@ async function main() {
 		}
 		const videoInfo = await getVideoInfo(videoPath);
 		const inputArgs = ["-i", videoPath];
-		await playStream(inputArgs, videoInfo.aspectRatio);
+		await playStream(inputArgs, videoInfo.aspectRatio, false);
 	}
 }
 
